@@ -3,7 +3,9 @@
 > Централізований каталог канонічних репозиторіїв CIMEIKA.
 > Кожен репо має роль у системі, стан і відповідального.
 
-_Останнє оновлення: 21.04.2026 (повний аудит Claude)_
+_Повний історичний аудит: 21.04.2026 (Claude). Часткова фактична актуалізація: 06.12.2026 (GPT)._ 
+
+**Поточний доказ:** [MIND.md — операційний зріз 06.12.2026](MIND.md). Читання ci-memory та оригіналу media/Ci.png перевірено. Решта станів розгортання, доменів, індексів і виконавчих середовищ нижче — історичні до повторної перевірки. Шість канонічних ролей — не повний перелік репозиторіїв. Приватні середовища в публічному реєстрі не розкриваються.
 
 ---
 
@@ -32,12 +34,12 @@ _Останнє оновлення: 21.04.2026 (повний аудит Claude)_
 ### Coordination Plane
 | Репо | Призначення | Стек | Стан | Деплой |
 |------|-------------|------|------|--------|
-| [ci-memory](https://github.com/Ihorog/ci-memory) | Shared AI agent context. MIND.md + CONSTITUTION.md + ci_state_code.json | Markdown + GitHub Actions | ✅ Активний | GitHub only |
+| [ci-memory](https://github.com/Ihorog/ci-memory) | Shared AI agent context. MIND.md + CONSTITUTION.md + ci_state_code.json | Markdown + GitHub Actions | ✅ Читання підтверджено 06.12.2026 | GitHub only |
 
 ### Assets Registry
 | Репо | Призначення | Стек | Стан | Деплой |
 |------|-------------|------|------|--------|
-| [media](https://github.com/Ihorog/media) | Brand assets, character imagery, narrative images, icon sets | Node.js + JS scripts | ✅ CDN active (indexes порожні) | GitHub Raw CDN |
+| [media](https://github.com/Ihorog/media) | Brand assets, character imagery, narrative images, icon sets | Node.js + JS scripts | ✅ Ci.png отримано 06.12.2026; CDN та індекси не перевірено | GitHub Raw CDN |
 
 ---
 
