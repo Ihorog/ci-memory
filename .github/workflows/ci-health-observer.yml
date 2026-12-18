@@ -1,0 +1,99 @@
+name: Ci health observer
+on:
+  push:
+    branches: ['copilot/add-ci-os-ledger-health-observer']
+permissions: {}
+jobs:
+  observe:
+    if: github.repository == 'Ihorog/ci-memory'
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Verify public inputs and restore a disposable state replica
+        shell: python
+        run: |
+          import base64, hashlib, json, os, pathlib, re, tempfile, time
+          from urllib.request import Request, urlopen
+          from urllib.error import HTTPError
+          
+          def fetch(path):
+              for attempt in range(2):
+                  try:
+                      req = Request("https://api.github.com/repos/Ihorog/" + path,
+                                    headers={"Accept": "application/vnd.github+json",
+                                             "User-Agent": "Ci-health-observer"})
+                      with urlopen(req, timeout=12) as res:
+                          return json.load(res)
+                  except HTTPError as e:
+                      if e.code < 500 or attempt:
+                          raise
+                  except OSError:
+                      if attempt:
+                          raise
+                  time.sleep(1)
+          
+          def sha(blob):
+              return hashlib.sha1(b"blob " + str(len(blob)).encode() + b"\0" + blob).hexdigest()
+          
+          def ensure(target, expected, restore):
+              if target.is_file() and sha(target.read_bytes()) == expected:
+                  return "reuse"
+              data = restore()
+              if sha(data) != expected:
+                  raise ValueError("source digest mismatch")
+              tmp = target.with_suffix(".tmp")
+              tmp.write_bytes(data)
+              os.replace(tmp, target)
+              if sha(target.read_bytes()) != expected:
+                  raise ValueError("readback failed")
+              return "restored"
+          
+          def check(root, repo, path):
+              commit = fetch(repo + "/commits/main")["sha"]
+              if not re.fullmatch("[0-9a-f]{40}", commit):
+                  raise ValueError("invalid revision")
+              file = fetch(repo + "/contents/" + path + "?ref=" + commit)
+              expected = file["sha"]
+              if not re.fullmatch("[0-9a-f]{40}", expected):
+                  raise ValueError("invalid blob")
+              target = root / repo
+              ensure(target, expected, lambda: base64.b64decode(file["content"]))
+              if repo == "ci-memory":
+                  # Fault injection confined to a disposable local replica.
+                  target.write_bytes(b"truncated")
+                  def restore():
+                      blob = fetch(repo + "/git/blobs/" + expected)
+                      return base64.b64decode(blob["content"])
+                  if ensure(target, expected, restore) != "restored":
+                      raise RuntimeError("repair was not exercised")
+                  if ensure(target, expected, None) != "reuse":
+                      raise RuntimeError("duplicate restore")
+                  if json.loads(target.read_bytes())["meta"]["schema"] != "ci_state_v1":
+                      raise ValueError("unexpected state schema")
+              if not target.stat().st_size:
+                  raise ValueError("empty input")
+              return repo + " " + commit + " " + expected
+          
+          def main():
+              failures = []
+              receipt = []
+              with tempfile.TemporaryDirectory() as tmp:
+                  root = pathlib.Path(tmp)
+                  for repo, path in [("ci-memory", "ci_state_code.json"),
+                                     ("Ci-Contact-Kernel", "src/cigraph/routing/ownershipRegistry.js"),
+                                     ("media", "README.md")]:
+                      try:
+                          receipt.append(check(root, repo, path))
+                      except Exception as e:
+                          failures.append(repo + " " + type(e).__name__ + " " + str(getattr(e, "code", "")))
+              for line in receipt + failures:
+                  print(line)
+              if failures:
+                  raise SystemExit(1)
+              print("PASS: 3 public sources, 1 isolated corruption, verified recovery, replay reused")
+              if os.environ.get("GITHUB_STEP_SUMMARY"):
+                  with open(os.environ["GITHUB_STEP_SUMMARY"],"a") as summary:
+                      print("Три публічні джерела прочитано. Тестову копію стану відновлено і звірено. Повтор без запису.",file=summary)
+          
+          if __name__ == "__main__":
+              main()
