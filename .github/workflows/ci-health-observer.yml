@@ -15,7 +15,7 @@ jobs:
           import base64, hashlib, json, os, pathlib, re, tempfile, time
           from urllib.request import Request, urlopen
           from urllib.error import HTTPError
-          
+
           def fetch(path):
               for attempt in range(2):
                   try:
@@ -31,59 +31,91 @@ jobs:
                       if attempt:
                           raise
                   time.sleep(1)
-          
+
           def sha(blob):
               return hashlib.sha1(b"blob " + str(len(blob)).encode() + b"\0" + blob).hexdigest()
-          
-          def ensure(target, expected, restore):
-              if target.is_file() and sha(target.read_bytes()) == expected:
-                  return "reuse"
-              data = restore()
-              if sha(data) != expected:
-                  raise ValueError("source digest mismatch")
-              tmp = target.with_suffix(".tmp")
-              tmp.write_bytes(data)
-              os.replace(tmp, target)
-              if sha(target.read_bytes()) != expected:
-                  raise ValueError("readback failed")
-              return "restored"
-          
+
+          def ensure(target, expected, primary, alternate):
+              if target.is_file():
+                  data = target.read_bytes()
+                  if sha(data) == expected:
+                      return data, "verified"
+              for mode, path in (("verified", primary), ("recovered", alternate)):
+                  try:
+                      data = base64.b64decode(fetch(path)["content"])
+                      if sha(data) != expected:
+                          raise ValueError("source digest mismatch")
+                      tmp = target.with_suffix(".tmp")
+                      tmp.write_bytes(data)
+                      os.replace(tmp, target)
+                      data = target.read_bytes()
+                      if sha(data) != expected:
+                          raise ValueError("readback failed")
+                      return data, mode
+                  except (OSError, KeyError, ValueError) as exc:
+                      if mode == "recovered" or (isinstance(exc, HTTPError) and exc.code in (401, 403, 429)):
+                          raise
+
           def check(root, repo, path):
-              commit = fetch(repo + "/commits/main")["sha"]
+              commit = fetch(repo + "/git/ref/heads/main")["object"]["sha"]
               if not re.fullmatch("[0-9a-f]{40}", commit):
                   raise ValueError("invalid revision")
-              # Pin the expected object independently of the content delivery path.
-              tree = fetch(repo + "/git/trees/" + commit + "?recursive=1")
+              tree = fetch(repo + "/git/trees/" + commit + ("?recursive=1" if "/" in path else ""))
               entries = [x for x in tree["tree"] if x["path"] == path and x["type"] == "blob"]
               if len(entries) != 1:
                   raise ValueError("missing or ambiguous source")
               expected = entries[0]["sha"]
               if not re.fullmatch("[0-9a-f]{40}", expected):
                   raise ValueError("invalid blob")
-              target = root / repo
-              def primary():
-                  item = fetch(repo + "/contents/" + path + "?ref=" + commit)
-                  return base64.b64decode(item["content"])
-              def alternate():
-                  item = fetch(repo + "/git/blobs/" + expected)
-                  return base64.b64decode(item["content"])
-              mode = "verified"
-              try:
-                  ensure(target, expected, primary)
-              except (OSError, KeyError, ValueError) as exc:
-                  if isinstance(exc, HTTPError) and exc.code in (401, 403, 429):
-                      raise
-                  ensure(target, expected, alternate)
-                  mode = "recovered"
-              if ensure(target, expected, None) != "reuse":
-                  raise RuntimeError("duplicate restore")
-              if repo == "ci-memory":
-                  if json.loads(target.read_bytes())["meta"]["schema"] != "ci_state_v1":
-                      raise ValueError("unexpected state schema")
-              if not target.stat().st_size:
+              data, mode = ensure(root / repo, expected, repo + "/contents/" + path + "?ref=" + commit,
+                                  repo + "/git/blobs/" + expected)
+              if not data:
                   raise ValueError("empty input")
+              if repo == "ci-memory" and json.loads(data)["meta"]["schema"] != "ci_state_v1":
+                  raise ValueError("unexpected state schema")
               return repo + " " + commit + " " + expected + " " + mode
-          
+
+          def point():
+              # Reconcile the public Android build on this branch's existing push event.
+              # Inputs are data only. No downloads, credentials, dispatches or writes.
+              repo = "Ci-Contact-Kernel/"
+              pr = fetch(repo + "pulls/130")
+              if pr["state"] == "closed":
+                  return "PR #130 закрито. Збірка поза перевіркою."
+              head = pr["head"]
+              revision = head["sha"]
+              if (head["repo"]["id"] != 1346796381 or head["ref"] != "ci-point-local-092"
+                      or not re.fullmatch("[0-9a-f]{40}", revision)):
+                  raise ValueError("unrecognized head")
+              runs = fetch(repo + "actions/workflows/347805314/runs?event=pull_request&head_sha=" + revision)
+              run = max((x for x in runs["workflow_runs"]
+                         if x["event"] == "pull_request" and x["head_sha"] == revision
+                         and x["head_branch"] == head["ref"] and x["workflow_id"] == 347805314
+                         and x["head_repository"]["id"] == 1346796381),
+                        key=lambda x: x["run_number"], default=None)
+              if not run or run["status"] != "completed" or run["conclusion"] != "success":
+                  raise ValueError("current build not successful")
+              rid = int(run["id"])
+              print("Ci Point", revision, "run", rid, "attempt", int(run["run_attempt"]))
+              items = fetch(repo + "actions/runs/" + str(rid) + "/artifacts")["artifacts"]
+              matches = [x for x in items if x["name"] == "ci-point-local-0.9.2-apk"]
+              if not matches:
+                  return "Ci Point #130 · збірка успішна, метадані APK відсутні."
+              if len(matches) != 1:
+                  raise ValueError("ambiguous artifact")
+              artifact = matches[0]
+              source = artifact["workflow_run"]
+              if (source["id"] != rid or source["head_sha"] != revision
+                      or source["repository_id"] != 1346796381 or source["head_repository_id"] != 1346796381
+                      or not re.fullmatch("sha256:[0-9a-f]{64}", artifact["digest"])
+                      or artifact["size_in_bytes"] <= 0):
+                  raise ValueError("invalid artifact provenance")
+              if fetch(repo + "pulls/130")["head"]["sha"] != revision:
+                  raise ValueError("head changed")
+              print("artifact", int(artifact["id"]), artifact["digest"], "expired", artifact["expired"])
+              state = "строк зберігання минув" if artifact["expired"] else "метадані архіву APK звірено"
+              return f"Ci Point #130 · [збірка {rid}](https://github.com/Ihorog/Ci-Contact-Kernel/actions/runs/{rid}) · {state}."
+
           def main():
               failures = []
               receipt = []
@@ -96,14 +128,23 @@ jobs:
                           receipt.append(check(root, repo, path))
                       except Exception as e:
                           failures.append(repo + " " + type(e).__name__ + " " + str(getattr(e, "code", "")))
+              try:
+                  report = point()
+              except Exception as exc:
+                  report = "Ci Point #130 · зв’язок зі збіркою не підтверджено."
+                  failures.append("Ci Point " + type(exc).__name__ + " " + str(getattr(exc, "code", "")))
+              print(report)
+              if os.environ.get("GITHUB_STEP_SUMMARY"):
+                  with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
+                      print(report, file=summary)
               for line in receipt + failures:
                   print(line)
               if failures:
                   raise SystemExit(1)
-              print("PASS: 3 public sources verified, replay reused")
+              print("PASS: 3 public sources verified")
               if os.environ.get("GITHUB_STEP_SUMMARY"):
                   with open(os.environ["GITHUB_STEP_SUMMARY"],"a") as summary:
-                      print("Джерел звірено — 3. Відновлено робочих копій — " + str(sum(x.endswith(" recovered") for x in receipt)) + ". Повтор без запису.",file=summary)
-          
+                      print("Джерел звірено — 3. Відновлено робочих копій — " + str(sum(x.endswith(" recovered") for x in receipt)) + ".",file=summary)
+
           if __name__ == "__main__":
               main()
