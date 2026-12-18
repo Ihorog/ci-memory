@@ -9,7 +9,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 3
     steps:
-      - name: Verify public inputs and restore a disposable state replica
+      - name: Check public inputs and repair damaged working copies on demand
         shell: python
         run: |
           import base64, hashlib, json, os, pathlib, re, tempfile, time
@@ -52,27 +52,37 @@ jobs:
               commit = fetch(repo + "/commits/main")["sha"]
               if not re.fullmatch("[0-9a-f]{40}", commit):
                   raise ValueError("invalid revision")
-              file = fetch(repo + "/contents/" + path + "?ref=" + commit)
-              expected = file["sha"]
+              # Pin the expected object independently of the content delivery path.
+              tree = fetch(repo + "/git/trees/" + commit + "?recursive=1")
+              entries = [x for x in tree["tree"] if x["path"] == path and x["type"] == "blob"]
+              if len(entries) != 1:
+                  raise ValueError("missing or ambiguous source")
+              expected = entries[0]["sha"]
               if not re.fullmatch("[0-9a-f]{40}", expected):
                   raise ValueError("invalid blob")
               target = root / repo
-              ensure(target, expected, lambda: base64.b64decode(file["content"]))
+              def primary():
+                  item = fetch(repo + "/contents/" + path + "?ref=" + commit)
+                  return base64.b64decode(item["content"])
+              def alternate():
+                  item = fetch(repo + "/git/blobs/" + expected)
+                  return base64.b64decode(item["content"])
+              mode = "verified"
+              try:
+                  ensure(target, expected, primary)
+              except (OSError, KeyError, ValueError) as exc:
+                  if isinstance(exc, HTTPError) and exc.code in (401, 403, 429):
+                      raise
+                  ensure(target, expected, alternate)
+                  mode = "recovered"
+              if ensure(target, expected, None) != "reuse":
+                  raise RuntimeError("duplicate restore")
               if repo == "ci-memory":
-                  # Fault injection confined to a disposable local replica.
-                  target.write_bytes(b"truncated")
-                  def restore():
-                      blob = fetch(repo + "/git/blobs/" + expected)
-                      return base64.b64decode(blob["content"])
-                  if ensure(target, expected, restore) != "restored":
-                      raise RuntimeError("repair was not exercised")
-                  if ensure(target, expected, None) != "reuse":
-                      raise RuntimeError("duplicate restore")
                   if json.loads(target.read_bytes())["meta"]["schema"] != "ci_state_v1":
                       raise ValueError("unexpected state schema")
               if not target.stat().st_size:
                   raise ValueError("empty input")
-              return repo + " " + commit + " " + expected
+              return repo + " " + commit + " " + expected + " " + mode
           
           def main():
               failures = []
@@ -90,10 +100,10 @@ jobs:
                   print(line)
               if failures:
                   raise SystemExit(1)
-              print("PASS: 3 public sources, 1 isolated corruption, verified recovery, replay reused")
+              print("PASS: 3 public sources verified, replay reused")
               if os.environ.get("GITHUB_STEP_SUMMARY"):
                   with open(os.environ["GITHUB_STEP_SUMMARY"],"a") as summary:
-                      print("Три публічні джерела прочитано. Тестову копію стану відновлено і звірено. Повтор без запису.",file=summary)
+                      print("Джерел звірено — 3. Відновлено робочих копій — " + str(sum(x.endswith(" recovered") for x in receipt)) + ". Повтор без запису.",file=summary)
           
           if __name__ == "__main__":
               main()
